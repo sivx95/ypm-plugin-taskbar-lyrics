@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
@@ -180,9 +181,34 @@ unsafe fn enum_monitors() -> Vec<MonitorInfo> {
             Some(monitor_cb),
             LPARAM(out as isize),
         );
-        let v = *Box::from_raw(out);
+        let mut v = *Box::from_raw(out);
+        // 稳定排序：主屏固定排在首位，其余副屏保持枚举顺序，保证与设置项及启动提示一致
+        v.sort_by_key(|m| !m.primary);
         v
     }
+}
+
+fn select_monitor<'a>(mons: &'a [MonitorInfo], screen: &str) -> &'a MonitorInfo {
+    let s = screen.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("primary") || s == "1" {
+        return mons.iter().find(|m| m.primary).unwrap_or(&mons[0]);
+    }
+    if s.eq_ignore_ascii_case("secondary") {
+        return mons
+            .iter()
+            .find(|m| !m.primary)
+            .or_else(|| mons.iter().find(|m| m.primary))
+            .unwrap_or(&mons[0]);
+    }
+    if let Ok(n) = s.parse::<usize>() {
+        if n >= 2 {
+            // "2" 表示第 1 块副屏（非主屏），"3" 表示第 2 块副屏，避免受系统枚举顺序影响
+            if let Some(m) = mons.iter().filter(|m| !m.primary).nth(n - 2) {
+                return m;
+            }
+        }
+    }
+    mons.iter().find(|m| m.primary).unwrap_or(&mons[0])
 }
 
 unsafe extern "system" fn monitor_cb(hmon: HMONITOR, _dc: HDC, _rc: *mut RECT, data: LPARAM) -> BOOL {
@@ -213,8 +239,8 @@ unsafe extern "system" fn monitor_cb(hmon: HMONITOR, _dc: HDC, _rc: *mut RECT, d
     }
 }
 
-// 副屏时钟占位宽度（任务栏右缘 - 时钟左缘），UIA 实测后进程内缓存
-static CLOCK_W: std::sync::Mutex<Option<i32>> = std::sync::Mutex::new(None);
+// 副屏时钟占位宽度（任务栏右缘 - 时钟左缘），按 (tray HWND, DPI) 进程内缓存
+static CLOCK_W: std::sync::Mutex<Option<(isize, i32, i32)>> = std::sync::Mutex::new(None);
 
 unsafe fn uia_clock_width(tray: HWND, bar_right: i32) -> Option<i32> {
     let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -228,15 +254,15 @@ unsafe fn uia_clock_width(tray: HWND, bar_right: i32) -> Option<i32> {
         .ok()?;
     let arr = root.FindAll(TreeScope_Descendants, &cond).ok()?;
     let n = arr.Length().ok()?;
-    let mut best: Option<i32> = None; // 最右一个 OmniButton 的左缘
+    let mut best: Option<(i32, i32)> = None; // 最右一个 OmniButton 的 (left, right)
     for i in 0..n {
         let e = arr.GetElement(i).ok()?;
         let r = e.CurrentBoundingRectangle().ok()?;
-        if r.right > r.left && best.map_or(true, |b| r.right > b) {
-            best = Some(r.left);
+        if r.right > r.left && best.map_or(true, |b| r.right > b.1) {
+            best = Some((r.left, r.right));
         }
     }
-    let left = best?;
+    let (left, _) = best?;
     let w = bar_right - left;
     if (20..400).contains(&w) {
         Some(w)
@@ -247,9 +273,9 @@ unsafe fn uia_clock_width(tray: HWND, bar_right: i32) -> Option<i32> {
 
 // Win11 原生任务栏图标块（开始按钮 + 固定/运行中应用）为 XAML 绘制、无 HWND，
 // 用 UIA 实测：取任务栏条带内所有 Button 元素，排除 SystemTray.* 托盘按钮，
-// 得到图标块左右缘。结果带 TTL 缓存（固定/启动应用会改变块宽），
-// UIA 失败时回退到上一次成功值。单个元素取属性失败只跳过该元素，不中断整体测量。
-static ICON_BLOCK: std::sync::Mutex<Option<((i32, i32), f64)>> = std::sync::Mutex::new(None);
+// 得到图标块左右缘。结果按 tray HWND + TTL 缓存（避免切屏时串用另一块屏的坐标），
+// UIA 失败时仅回退同一任务栏 HWND 的上一次成功值。单个元素取属性失败只跳过该元素，不中断整体测量。
+static ICON_BLOCK: std::sync::Mutex<Option<(isize, (i32, i32), f64)>> = std::sync::Mutex::new(None);
 
 // 诊断日志：仅当 %TEMP%\lyric-relay-debug.log 已存在时追加写入（删文件即关闭）
 fn dbg_log(s: &str) {
@@ -272,10 +298,18 @@ fn dbg_log(s: &str) {
 
 unsafe fn uia_icon_block(tray: HWND, tb: &RECT, tray_left: i32) -> Option<(i32, i32)> {
     let now = now_ms();
+    let tray_key = tray.0 as isize;
     let cached = *ICON_BLOCK.lock().unwrap();
-    if let Some(((l, r), ts)) = cached {
+    let same_tray = cached.and_then(|(k, v, ts)| {
+        if k == tray_key && v.0 >= tb.left - 4 && v.1 <= tb.right + 4 {
+            Some((v, ts))
+        } else {
+            None
+        }
+    });
+    if let Some((v, ts)) = same_tray {
         if now - ts < 2000.0 {
-            return Some((l, r));
+            return Some(v);
         }
     }
     let measure = || -> Option<(i32, i32)> {
@@ -375,10 +409,10 @@ unsafe fn uia_icon_block(tray: HWND, tb: &RECT, tray_left: i32) -> Option<(i32, 
     };
     match measure() {
         Some(v) => {
-            *ICON_BLOCK.lock().unwrap() = Some((v, now));
+            *ICON_BLOCK.lock().unwrap() = Some((tray_key, v, now));
             Some(v)
         }
-        None => cached.map(|(v, _)| v),
+        None => same_tray.map(|(v, _)| v),
     }
 }
 
@@ -407,11 +441,14 @@ unsafe fn find_descendant(root: HWND, class: &'static str) -> HWND {
     d.found
 }
 
-// 找到覆盖 monitor 的 Shell_TrayWnd：(任务栏rect, 托盘左缘, 图标块(可能未知), 托盘HWND)
-unsafe fn find_taskbar(monitor: &RECT) -> Option<(RECT, i32, Option<(i32, i32)>, HWND)> {
+// 找到覆盖 monitor 的 Shell_TrayWnd：(任务栏rect, 托盘左缘(若查到TrayNotifyWnd), 是否副屏任务栏, 图标块(可能未知), 托盘HWND)
+unsafe fn find_taskbar(monitor: &RECT) -> Option<(RECT, Option<i32>, bool, Option<(i32, i32)>, HWND)> {
     unsafe {
-        let mut cb_data: (Option<(RECT, i32, Option<(i32, i32)>, HWND)>, i64, *const RECT) =
-            (None, -1i64, monitor as *const RECT);
+        let mut cb_data: (
+            Option<(RECT, Option<i32>, bool, Option<(i32, i32)>, HWND)>,
+            i64,
+            *const RECT,
+        ) = (None, 0i64, monitor as *const RECT);
         let pdata = &mut cb_data as *mut _ as isize;
         let _ = EnumWindows(Some(tray_cb), LPARAM(pdata));
         cb_data.0
@@ -421,7 +458,7 @@ unsafe fn find_taskbar(monitor: &RECT) -> Option<(RECT, i32, Option<(i32, i32)>,
 unsafe extern "system" fn tray_cb(hwnd: HWND, data: LPARAM) -> BOOL {
     unsafe {
         let (found, best_area, monitor) = &mut *(data.0 as *mut (
-            Option<(RECT, i32, Option<(i32, i32)>, HWND)>,
+            Option<(RECT, Option<i32>, bool, Option<(i32, i32)>, HWND)>,
             i64,
             *const RECT,
         ));
@@ -431,7 +468,8 @@ unsafe extern "system" fn tray_cb(hwnd: HWND, data: LPARAM) -> BOOL {
             return true.into();
         }
         let name = String::from_utf16_lossy(&cls[..n.min(63)]);
-        if name != "Shell_TrayWnd" && !name.starts_with("Shell_SecondaryTrayWnd") {
+        let is_secondary = name.starts_with("Shell_SecondaryTrayWnd");
+        if name != "Shell_TrayWnd" && !is_secondary {
             return true.into();
         }
         if !IsWindowVisible(hwnd).as_bool() {
@@ -442,41 +480,19 @@ unsafe extern "system" fn tray_cb(hwnd: HWND, data: LPARAM) -> BOOL {
             return true.into();
         }
         let mon = **monitor;
-        // 与目标 monitor 有交集才算
+        // 与目标 monitor 有交集才算（best_area 从 0 开始，零交集不会误命中）
         let ix = (rc.right.min(mon.right) - rc.left.max(mon.left)).max(0);
         let iy = (rc.bottom.min(mon.bottom) - rc.top.max(mon.top)).max(0);
         let area = (ix * iy) as i64;
         if area > *best_area {
             *best_area = area;
-            // 托盘左缘
-            let mut tray_left = rc.right - 200;
+            // 托盘左缘（副屏 XAML 时钟的 UIA 测量放到 EnumWindows 回调外执行）
+            let mut tray_left: Option<i32> = None;
             let notify = find_descendant(hwnd, "TrayNotifyWnd");
-            let mut found_notify = false;
             if !notify.is_invalid() {
                 let mut trc = RECT::default();
                 if GetWindowRect(notify, &mut trc).is_ok() && trc.left > rc.left {
-                    tray_left = trc.left;
-                    found_notify = true;
-                }
-            }
-            if !found_notify && name.starts_with("Shell_SecondaryTrayWnd") {
-                // 副屏时钟是 XAML 绘制（无 HWND），用 UIA 实测其占位宽度，结果缓存
-                let cached = *CLOCK_W.lock().unwrap();
-                match cached {
-                    Some(w) => tray_left = rc.right - w,
-                    None => {
-                        match uia_clock_width(hwnd, rc.right) {
-                            Some(w) => {
-                                *CLOCK_W.lock().unwrap() = Some(w);
-                                tray_left = rc.right - w;
-                            }
-                            None => {
-                                // UIA 不可用时按 DPI 估算
-                                let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-                                tray_left = rc.right - (110 * dpi / 96);
-                            }
-                        }
-                    }
+                    tray_left = Some(trc.left);
                 }
             }
             // 图标块边界：优先实测经典结构（Win10 / StartAllBack 类替换壳）的
@@ -512,31 +528,162 @@ unsafe extern "system" fn tray_cb(hwnd: HWND, data: LPARAM) -> BOOL {
                 // 存在重入超时风险，会导致测量整体失败）
                 (None, None) => None,
             };
-            *found = Some((rc, tray_left, ib, hwnd));
+            *found = Some((rc, tray_left, is_secondary, ib, hwnd));
         }
         true.into()
     }
 }
 
-unsafe fn compute_geometry(state: &State) -> Geometry {
+// ---------------- 全屏检测（按目标显示器判断） ----------------
+
+unsafe fn window_bounds(hwnd: HWND) -> Option<RECT> {
+    let mut rc = RECT::default();
+    let dwm_ok = DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        &mut rc as *mut RECT as *mut c_void,
+        std::mem::size_of::<RECT>() as u32,
+    )
+    .is_ok();
+    if !dwm_ok && GetWindowRect(hwnd, &mut rc).is_err() {
+        return None;
+    }
+    if rc.right <= rc.left || rc.bottom <= rc.top {
+        return None;
+    }
+    Some(rc)
+}
+
+unsafe fn is_window_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED,
+        &mut cloaked as *mut u32 as *mut c_void,
+        std::mem::size_of::<u32>() as u32,
+    )
+    .is_ok()
+        && cloaked != 0
+}
+
+unsafe fn is_ignored_fullscreen_window(w: HWND, self_hwnd: HWND, tb_hwnd: HWND) -> bool {
+    if w.is_invalid()
+        || w == self_hwnd
+        || w == tb_hwnd
+        || w == GetDesktopWindow()
+        || w == GetShellWindow()
+    {
+        return true;
+    }
+    if !IsWindowVisible(w).as_bool() || IsIconic(w).as_bool() {
+        return true;
+    }
+    if is_window_cloaked(w) {
+        return true;
+    }
+    let ex = GetWindowLongW(w, GWL_EXSTYLE) as u32;
+    // 排除透明点击穿透叠加层（例如悬浮 HUD/歌词/录屏框）
+    if (ex & WS_EX_TRANSPARENT.0) != 0 && (ex & WS_EX_LAYERED.0) != 0 {
+        return true;
+    }
+    let mut cls = [0u16; 64];
+    let n = GetClassNameW(w, &mut cls) as usize;
+    if n > 0 {
+        let name = String::from_utf16_lossy(&cls[..n.min(63)]);
+        if matches!(
+            name.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "SHELLDLL_DefView"
+                | "Shell_TrayWnd"
+                | "EdgeUiInputTopWndClass"
+                | "DummyDwmListenerWindow"
+                | "ForegroundStaging"
+                | "ApplicationManager_DesktopShellWindow"
+        ) || name.starts_with("Shell_SecondaryTrayWnd")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn covers_monitor(rc: &RECT, mon: &RECT) -> bool {
+    rc.left <= mon.left + 2
+        && rc.top <= mon.top + 2
+        && rc.right >= mon.right - 2
+        && rc.bottom >= mon.bottom - 2
+}
+
+struct FsSearch {
+    self_hwnd: HWND,
+    tb_hwnd: HWND,
+    mon: RECT,
+    fullscreen: bool,
+}
+
+unsafe extern "system" fn fs_cb(w: HWND, data: LPARAM) -> BOOL {
+    let ctx = &mut *(data.0 as *mut FsSearch);
+    if is_ignored_fullscreen_window(w, ctx.self_hwnd, ctx.tb_hwnd) {
+        return true.into();
+    }
+    let ex = GetWindowLongW(w, GWL_EXSTYLE) as u32;
+    // 工具窗（浮窗、托盘弹层、小组件）既不视为全屏任务，也不阻断对下层全屏视频的判定
+    if (ex & WS_EX_TOOLWINDOW.0) != 0 {
+        return true.into();
+    }
+    let Some(rc) = window_bounds(w) else {
+        return true.into();
+    };
+    if covers_monitor(&rc, &ctx.mon) {
+        ctx.fullscreen = true;
+        return false.into();
+    }
+    // 若在目标显示器上先遇到一个非置顶的常规应用窗口（非全屏），说明任务栏已回到可见态，停止继续向下找
+    if (ex & WS_EX_TOPMOST.0) == 0 {
+        let w_w = (rc.right - rc.left) as i64;
+        let w_h = (rc.bottom - rc.top) as i64;
+        if w_w >= 200 && w_h >= 100 {
+            let ix = (rc.right.min(ctx.mon.right) - rc.left.max(ctx.mon.left)).max(0) as i64;
+            let iy = (rc.bottom.min(ctx.mon.bottom) - rc.top.max(ctx.mon.top)).max(0) as i64;
+            if ix * iy * 2 >= w_w * w_h {
+                return false.into();
+            }
+        }
+    }
+    true.into()
+}
+
+// 检测目标显示器当前是否有全屏应用（视频/游戏/网页全屏等）：
+// 1) 先查前台窗口：覆盖独占全屏、无边框全屏及浏览器全屏；
+// 2) 再按 Z 序扫描目标显示器最上层应用窗口：覆盖双屏时全屏视频在副屏播放但焦点切去主屏的场景。
+unsafe fn is_monitor_fullscreen(self_hwnd: HWND, tb_hwnd: HWND, mon: &RECT) -> bool {
+    let fg = GetForegroundWindow();
+    if !is_ignored_fullscreen_window(fg, self_hwnd, tb_hwnd) {
+        if let Some(rc) = window_bounds(fg) {
+            if covers_monitor(&rc, mon) {
+                return true;
+            }
+        }
+    }
+    let mut ctx = FsSearch {
+        self_hwnd,
+        tb_hwnd,
+        mon: *mon,
+        fullscreen: false,
+    };
+    let _ = EnumWindows(Some(fs_cb), LPARAM(&mut ctx as *mut _ as isize));
+    ctx.fullscreen
+}
+
+unsafe fn compute_geometry(state: &State, self_hwnd: HWND) -> Geometry {
     let mons = enum_monitors();
     if mons.is_empty() {
         return Geometry::default();
     }
-    let idx: usize = state
-        .cfg
-        .screen
-        .trim()
-        .parse()
-        .unwrap_or(0usize)
-        .saturating_sub(1);
-    let mon = if idx > 0 && idx < mons.len() {
-        &mons[idx]
-    } else {
-        mons.iter().find(|m| m.primary).unwrap_or(&mons[0])
-    };
+    let mon = select_monitor(&mons, &state.cfg.screen);
 
-    let Some((tb, tray_left, ib, tb_hwnd)) = find_taskbar(&mon.rect) else {
+    let Some((tb, notify_left, is_secondary, ib, tb_hwnd)) = find_taskbar(&mon.rect) else {
         return Geometry::default();
     };
 
@@ -546,6 +693,32 @@ unsafe fn compute_geometry(state: &State) -> Geometry {
     if vis_w < 50 || vis_h < 8 {
         return Geometry::default();
     }
+
+    // 目标显示器存在全屏窗口时自动隐藏歌词条，避免覆盖全屏视频/游戏画面
+    if is_monitor_fullscreen(self_hwnd, tb_hwnd, &mon.rect) {
+        return Geometry::default();
+    }
+
+    // 托盘左缘：优先用 TrayNotifyWnd，副屏 XAML 时钟在 EnumWindows 回调之外走 UIA 实测并按 HWND+DPI 缓存
+    let tray_left = match notify_left {
+        Some(l) => l,
+        None if is_secondary => {
+            let dpi = GetDpiForWindow(tb_hwnd).max(96) as i32;
+            let key = tb_hwnd.0 as isize;
+            let cached = *CLOCK_W.lock().unwrap();
+            match cached {
+                Some((k, d, w)) if k == key && d == dpi => tb.right - w,
+                _ => match uia_clock_width(tb_hwnd, tb.right) {
+                    Some(w) => {
+                        *CLOCK_W.lock().unwrap() = Some((key, dpi, w));
+                        tb.right - w
+                    }
+                    None => tb.right - (110 * dpi / 96),
+                },
+            }
+        }
+        None => tb.right - 200,
+    };
 
     // 图标块边界：HWND 实测与 UIA 实测取并集。
     // Win11 24H2+ 残留可见的 legacy ReBarWindow32/MSTaskSwWClass，其 rect 只
@@ -841,7 +1014,9 @@ unsafe fn render(hwnd: HWND, st: &mut State) {
     let geo = match GEO.as_ref() {
         Some(g) if g.valid => *g,
         _ => {
-            let _ = ShowWindow(hwnd, SW_HIDE);
+            if IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
             return;
         }
     };
@@ -871,7 +1046,9 @@ unsafe fn render(hwnd: HWND, st: &mut State) {
 
     let show_title = st.cfg.empty == "title" && st.lines.is_empty() && !st.track.title.is_empty();
     if act == usize::MAX && !show_title {
-        let _ = ShowWindow(hwnd, SW_HIDE);
+        if IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
         return;
     }
     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -1058,7 +1235,8 @@ fn http_thread(hwnd: HWND) {
                                 }
                             }
                         }
-                    } else if data.len() >= head_end + clen {
+                    }
+                    if head_end > 0 && data.len() >= head_end + clen {
                         break;
                     }
                     if data.len() > 4_000_000 {
@@ -1107,7 +1285,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         match msg {
             WM_TIMER => {
                 if wp.0 as usize == TIMER_GEO {
-                    let g = compute_geometry(st);
+                    let g = compute_geometry(st, hwnd);
                     GEO = Some(g);
                     if g.valid {
                         let w = g.region_right - g.region_left;
@@ -1129,7 +1307,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let b = Box::from_raw(lp.0 as *mut String);
                 handle_message(st, &b);
                 // 配置可能改变字体/几何，立即刷新
-                let g = compute_geometry(st);
+                let g = compute_geometry(st, hwnd);
                 GEO = Some(g);
                 if g.valid {
                     let w = g.region_right - g.region_left;

@@ -82,8 +82,9 @@ async function sendCfg() {
   const c = readCfg();
   const s = JSON.stringify(c);
   if (s !== lastCfg) {
-    lastCfg = s;
-    await send({ type: "config", ...c });
+    if (await send({ type: "config", ...c })) {
+      lastCfg = s;
+    }
   }
 }
 
@@ -98,6 +99,9 @@ async function pump() {
     const st = await host.player.current();
     await send({ type: "state", ...st });
   } catch (e) {}
+  if (!lastCfg && linked) {
+    await sendCfg();
+  }
   return linked;
 }
 
