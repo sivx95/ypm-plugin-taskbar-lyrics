@@ -17,6 +17,7 @@ function readCfg() {
     screen: host.setting("screen"),
     side: host.setting("side"),
     textAlign: host.setting("textAlign"),
+    colorMode: host.setting("colorMode"),
     mode: host.setting("mode"),
     translation: host.setting("translation"),
     fontSize: host.setting("fontSize"),

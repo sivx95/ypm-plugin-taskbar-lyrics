@@ -66,6 +66,7 @@ struct Config {
     screen: String,
     side: String,      // "" = right, "left"
     text_align: String,// "" = left, "center", "right"
+    color_mode: String,// "dark" = black text, other/"" = white text
     mode: String,      // "" = dual, "single"
     translation: String, // "" = on, "off"
     font_size: String,   // "" = 16
@@ -760,6 +761,7 @@ unsafe fn apply_config(st: &mut State, v: &Value) {
         screen: json_str(v, "screen"),
         side: json_str(v, "side"),
         text_align: json_str(v, "textAlign"),
+        color_mode: json_str(v, "colorMode"),
         mode: json_str(v, "mode"),
         translation: json_str(v, "translation"),
         font_size: json_str(v, "fontSize"),
@@ -1149,6 +1151,7 @@ unsafe fn render(hwnd: HWND, st: &mut State) {
     let fade_h = 14i32.min(w / 4).max(1);
     let fade_l = st.cfg.text_align == "right";
     let fade_r = !fade_l;
+    let black_text = st.cfg.color_mode == "dark";
     let px = std::slice::from_raw_parts_mut(bits as *mut u32, n);
     for y in 0..h {
         for x in 0..w {
@@ -1168,10 +1171,15 @@ unsafe fn render(hwnd: HWND, st: &mut State) {
                 f *= (w - x) as f64 / fade_h as f64;
             }
             a *= f;
-            px[(y * w + x) as usize] = ((a as u32) << 24)
-                | (((r * f) as u32) << 16)
-                | (((g * f) as u32) << 8)
-                | (b * f) as u32;
+            if black_text {
+                // 黑字：文字覆盖度作为 alpha，RGB 保持 0（预乘 alpha）
+                px[(y * w + x) as usize] = (a as u32) << 24;
+            } else {
+                px[(y * w + x) as usize] = ((a as u32) << 24)
+                    | (((r * f) as u32) << 16)
+                    | (((g * f) as u32) << 8)
+                    | (b * f) as u32;
+            }
         }
     }
 
